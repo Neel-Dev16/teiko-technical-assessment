@@ -1,6 +1,7 @@
-.DS_Store
 __pycache__/
-*.py[cod]
+*.pyc
+.DS_Store
 .mplconfig/
-*.db-shm
-*.db-wal
+cell-count.db
+cell-count.db-shm
+cell-count.db-wal

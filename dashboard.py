@@ -11,6 +11,7 @@ any analysis logic.
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from pathlib import Path
 
@@ -19,6 +20,10 @@ import streamlit as st
 
 
 REPO_ROOT = Path(__file__).resolve().parent
+os.environ.setdefault("MPLCONFIGDIR", str(REPO_ROOT / ".mplconfig"))
+
+import matplotlib.pyplot as plt
+
 DATABASE_PATH = REPO_ROOT / "cell-count.db"
 OUTPUTS_DIR = REPO_ROOT / "outputs"
 SUMMARY_PATH = OUTPUTS_DIR / "summary_table.csv"
@@ -26,6 +31,7 @@ SIGNIFICANCE_PATH = OUTPUTS_DIR / "significance_results.csv"
 BOXPLOT_PATH = OUTPUTS_DIR / "responder_vs_nonresponder_boxplot.png"
 PART4_PATH = OUTPUTS_DIR / "part4_results.txt"
 ALPHA = 0.05
+POPULATION_OPTIONS = ["All", "b_cell", "cd4_t_cell", "cd8_t_cell", "nk_cell", "monocyte"]
 
 
 @st.cache_data
@@ -96,6 +102,39 @@ def dataset_statistics(database_path: Path) -> dict[str, int]:
         }
 
 
+@st.cache_data
+def part3_response_by_sample(database_path: Path) -> dict[str, str]:
+    """Read the existing Part 3 cohort membership for dashboard display only."""
+    query = """
+        SELECT
+            samples.sample_code,
+            responses.response_name
+        FROM samples
+        JOIN subjects
+            ON subjects.subject_id = samples.subject_id
+        JOIN conditions
+            ON conditions.condition_id = subjects.condition_id
+        JOIN treatments
+            ON treatments.treatment_id = subjects.treatment_id
+        JOIN responses
+            ON responses.response_id = subjects.response_id
+        JOIN sample_types
+            ON sample_types.sample_type_id = samples.sample_type_id
+        WHERE conditions.condition_name = 'melanoma'
+            AND treatments.treatment_name = 'miraclib'
+            AND sample_types.sample_type_name = 'PBMC'
+            AND responses.response_name IN ('yes', 'no')
+        ORDER BY samples.sample_id
+    """
+    uri = f"file:{database_path.resolve()}?mode=ro"
+    with sqlite3.connect(uri, uri=True) as connection:
+        connection.row_factory = sqlite3.Row
+        return {
+            row["sample_code"]: row["response_name"]
+            for row in connection.execute(query)
+        }
+
+
 def population_label(population: str) -> str:
     """Format database population names for dashboard display only."""
     labels = {
@@ -123,6 +162,21 @@ def significance_display_frame(significance: pd.DataFrame) -> pd.DataFrame:
         lambda value: "Significant" if as_boolean(value) else "Not Significant"
     )
     return display
+
+
+def population_ranking_frame(significance: pd.DataFrame) -> pd.DataFrame:
+    """Rank populations by p-value for clearer review."""
+    ranking = significance.sort_values("p_value", ascending=True).reset_index(drop=True)
+    return pd.DataFrame(
+        {
+            "Rank": ranking.index + 1,
+            "Population": ranking["population"].map(population_label),
+            "P-value": ranking["p_value"].map(lambda value: f"{float(value):.4f}"),
+            "Significant": ranking["significant"].map(
+                lambda value: "Significant" if as_boolean(value) else "Not Significant"
+            ),
+        }
+    )
 
 
 def response_group_sizes(significance: pd.DataFrame) -> tuple[int, int]:
@@ -173,6 +227,80 @@ def response_analysis_summary(significance: pd.DataFrame) -> str:
     )
 
 
+def key_findings(significance: pd.DataFrame) -> list[str]:
+    """Return dynamically generated significant-population findings."""
+    significant_rows = significance[
+        significance["significant"].map(as_boolean)
+    ].sort_values("p_value")
+    if significant_rows.empty:
+        return [f"No statistically significant populations were identified at alpha = {ALPHA}."]
+
+    return [
+        (
+            f"{population_label(row.population)} relative frequencies showed a "
+            "statistically significant difference between responders and "
+            f"non-responders (p = {float(row.p_value):.4f})."
+        )
+        for row in significant_rows.itertuples(index=False)
+    ]
+
+
+def selected_population_details(
+    significance: pd.DataFrame,
+    population: str,
+) -> pd.Series:
+    """Get the existing p-value and cohort sizes for one population."""
+    match = significance[significance["population"] == population]
+    if match.empty:
+        raise ValueError(f"Population not found in significance results: {population}")
+    return match.iloc[0]
+
+
+def selected_population_percentages(
+    summary: pd.DataFrame,
+    sample_responses: dict[str, str],
+    population: str,
+) -> pd.DataFrame:
+    """Build plotting data from generated summary percentages and cohort labels."""
+    filtered = summary[summary["population"] == population].copy()
+    filtered["response"] = filtered["sample"].map(sample_responses)
+    filtered = filtered.dropna(subset=["response"])
+    filtered["Response"] = filtered["response"].map(
+        {"yes": "Responder", "no": "Non-Responder"}
+    )
+    return filtered
+
+
+def render_selected_population_boxplot(
+    summary: pd.DataFrame,
+    sample_responses: dict[str, str],
+    population: str,
+) -> None:
+    """Show a dashboard-only boxplot for one population's relative frequencies."""
+    plot_data = selected_population_percentages(summary, sample_responses, population)
+    responder_values = plot_data.loc[
+        plot_data["response"] == "yes", "percentage"
+    ].tolist()
+    non_responder_values = plot_data.loc[
+        plot_data["response"] == "no", "percentage"
+    ].tolist()
+
+    fig, axis = plt.subplots(figsize=(6, 4))
+    axis.boxplot(
+        [responder_values, non_responder_values],
+        tick_labels=["Responders", "Non-Responders"],
+        patch_artist=True,
+        boxprops={"facecolor": "#8ecae6", "edgecolor": "#1f2933"},
+        medianprops={"color": "#d62828", "linewidth": 1.6},
+        whiskerprops={"color": "#1f2933"},
+        capprops={"color": "#1f2933"},
+    )
+    axis.set_title(population_label(population))
+    axis.set_ylabel("relative frequency (%)")
+    axis.grid(axis="y", alpha=0.25)
+    st.pyplot(fig, clear_figure=True)
+
+
 def render_download_buttons() -> None:
     """Expose generated analysis outputs without recalculating them."""
     st.sidebar.subheader("Downloads")
@@ -214,10 +342,25 @@ def render_data_overview(summary: pd.DataFrame, stats: dict[str, int]) -> None:
     metric_columns[4].metric("Populations", f"{stats['cell_populations']:,}")
 
     st.subheader("Summary Table")
-    st.dataframe(summary, width="stretch", height=420)
+    sample_search = st.text_input("Search by sample ID", placeholder="sample00000")
+    if sample_search.strip():
+        visible_summary = summary[
+            summary["sample"].astype(str).str.contains(
+                sample_search.strip(),
+                case=False,
+                na=False,
+            )
+        ]
+    else:
+        visible_summary = summary
+    st.dataframe(visible_summary, width="stretch", height=420)
 
 
-def render_response_analysis(significance: pd.DataFrame) -> None:
+def render_response_analysis(
+    summary: pd.DataFrame,
+    significance: pd.DataFrame,
+    sample_responses: dict[str, str],
+) -> None:
     """Display Part 3 responder/non-responder plot and p-value table."""
     st.header("Response Analysis")
 
@@ -226,15 +369,38 @@ def render_response_analysis(significance: pd.DataFrame) -> None:
     metric_columns[0].metric("Responders", f"{responder_n:,}")
     metric_columns[1].metric("Non-Responders", f"{non_responder_n:,}")
 
+    st.subheader("Key Findings")
+    for finding in key_findings(significance):
+        st.info(finding)
+
     st.subheader("Analysis Summary")
     st.write(response_analysis_summary(significance))
 
     st.subheader("Responder vs Non-Responder Boxplot")
-    st.image(str(BOXPLOT_PATH), width="stretch")
+    selected_population = st.selectbox("Population", POPULATION_OPTIONS)
+    if selected_population == "All":
+        st.image(str(BOXPLOT_PATH), width="stretch")
+    else:
+        details = selected_population_details(significance, selected_population)
+        metric_columns = st.columns(3)
+        metric_columns[0].metric("P-value", f"{float(details['p_value']):.4f}")
+        metric_columns[1].metric("Responders", f"{int(details['responder_n']):,}")
+        metric_columns[2].metric(
+            "Non-Responders",
+            f"{int(details['non_responder_n']):,}",
+        )
+        render_selected_population_boxplot(summary, sample_responses, selected_population)
 
     st.subheader("Significance Results")
     st.dataframe(
         significance_display_frame(significance),
+        width="stretch",
+        hide_index=True,
+    )
+
+    st.subheader("Population Ranking")
+    st.dataframe(
+        population_ranking_frame(significance),
         width="stretch",
         hide_index=True,
     )
@@ -260,6 +426,12 @@ def render_baseline_analysis(part4: dict[str, pd.DataFrame | float | None]) -> N
     with left:
         st.subheader("Project Counts")
         st.dataframe(project_counts, width="stretch", hide_index=True)
+        if not project_counts.empty:
+            st.bar_chart(
+                project_counts.set_index("project")["sample_count"],
+                x_label="Project",
+                y_label="Sample Count",
+            )
     with middle:
         st.subheader("Response Counts")
         st.dataframe(response_counts, width="stretch", hide_index=True)
@@ -284,6 +456,7 @@ def main() -> None:
     significance = load_csv(SIGNIFICANCE_PATH)
     part4 = load_part4_results(PART4_PATH)
     stats = dataset_statistics(DATABASE_PATH)
+    sample_responses = part3_response_by_sample(DATABASE_PATH)
     render_download_buttons()
 
     section = st.sidebar.radio(
@@ -294,7 +467,7 @@ def main() -> None:
     if section == "Data Overview":
         render_data_overview(summary, stats)
     elif section == "Response Analysis":
-        render_response_analysis(significance)
+        render_response_analysis(summary, significance, sample_responses)
     else:
         render_baseline_analysis(part4)
 
