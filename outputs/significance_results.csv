@@ -1,0 +1,6 @@
+population,responder_n,non_responder_n,p_value,significant
+b_cell,993,975,0.055702309738266245,False
+cd4_t_cell,993,975,0.013344218813937624,True
+cd8_t_cell,993,975,0.6390858847346418,False
+monocyte,993,975,0.16315013268752876,False
+nk_cell,993,975,0.1210507982042857,False
