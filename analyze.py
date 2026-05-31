@@ -3,7 +3,7 @@
 
 Part 2 creates a per-sample/per-population summary table.
 Part 3 compares melanoma PBMC samples treated with miraclib across responder
-groups. Part 4 is intentionally not implemented here.
+groups. Part 4 creates baseline cohort counts for future dashboard use.
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ DEFAULT_DATABASE_PATH = REPO_ROOT / "cell-count.db"
 DEFAULT_SUMMARY_PATH = REPO_ROOT / "outputs" / "summary_table.csv"
 DEFAULT_BOXPLOT_PATH = REPO_ROOT / "outputs" / "responder_vs_nonresponder_boxplot.png"
 DEFAULT_SIGNIFICANCE_PATH = REPO_ROOT / "outputs" / "significance_results.csv"
+DEFAULT_PART4_PATH = REPO_ROOT / "outputs" / "part4_results.txt"
 SUMMARY_COLUMNS = ["sample", "total_count", "population", "count", "percentage"]
 SIGNIFICANCE_COLUMNS = [
     "population",
@@ -66,6 +67,12 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=DEFAULT_SIGNIFICANCE_PATH,
         help="Part 3 significance CSV to write.",
+    )
+    parser.add_argument(
+        "--part4-output",
+        type=Path,
+        default=DEFAULT_PART4_PATH,
+        help="Part 4 text report to write.",
     )
     return parser.parse_args()
 
@@ -296,12 +303,170 @@ def run_part3(
     return len(sample_responses), significance_rows
 
 
+def baseline_melanoma_miraclib_pbmc_where_clause() -> str:
+    """Shared Part 4 cohort filter.
+
+    The baseline cohort is defined using normalized database dimensions:
+    melanoma condition, miraclib treatment, PBMC sample type, and treatment
+    time zero. Keeping this in one function makes future dashboard queries use
+    the exact same cohort definition as the report.
+    """
+    return """
+        conditions.condition_name = 'melanoma'
+        AND treatments.treatment_name = 'miraclib'
+        AND sample_types.sample_type_name = 'PBMC'
+        AND samples.time_from_treatment_start = 0
+    """
+
+
+def part4_base_joins() -> str:
+    """Return the joins needed by Part 4 cohort-level queries."""
+    return """
+        FROM samples
+        JOIN subjects
+            ON subjects.subject_id = samples.subject_id
+        JOIN projects
+            ON projects.project_id = subjects.project_id
+        JOIN conditions
+            ON conditions.condition_id = subjects.condition_id
+        JOIN treatments
+            ON treatments.treatment_id = subjects.treatment_id
+        JOIN responses
+            ON responses.response_id = subjects.response_id
+        JOIN sample_types
+            ON sample_types.sample_type_id = samples.sample_type_id
+    """
+
+
+def sample_count_per_project(connection: sqlite3.Connection) -> list[dict[str, int | str]]:
+    """Count baseline melanoma/PBMC/miraclib samples within each project."""
+    query = f"""
+        SELECT
+            projects.project_code AS project,
+            COUNT(*) AS sample_count
+        {part4_base_joins()}
+        WHERE {baseline_melanoma_miraclib_pbmc_where_clause()}
+        GROUP BY projects.project_code
+        ORDER BY projects.project_code
+    """
+    return [dict(row) for row in connection.execute(query)]
+
+
+def response_counts(connection: sqlite3.Connection) -> list[dict[str, int | str]]:
+    """Count responders and non-responders in the Part 4 baseline cohort."""
+    query = f"""
+        SELECT
+            responses.response_name AS response,
+            COUNT(*) AS sample_count
+        {part4_base_joins()}
+        WHERE {baseline_melanoma_miraclib_pbmc_where_clause()}
+            AND responses.response_name IN ('yes', 'no')
+        GROUP BY responses.response_name
+        ORDER BY responses.response_name
+    """
+    return [dict(row) for row in connection.execute(query)]
+
+
+def sex_counts(connection: sqlite3.Connection) -> list[dict[str, int | str]]:
+    """Count male and female samples in the Part 4 baseline cohort."""
+    query = f"""
+        SELECT
+            subjects.sex AS sex,
+            COUNT(*) AS sample_count
+        {part4_base_joins()}
+        WHERE {baseline_melanoma_miraclib_pbmc_where_clause()}
+        GROUP BY subjects.sex
+        ORDER BY subjects.sex
+    """
+    return [dict(row) for row in connection.execute(query)]
+
+
+def average_baseline_b_cell_count_for_male_responders(
+    connection: sqlite3.Connection,
+) -> float | None:
+    """Average B-cell counts for melanoma male responders at baseline.
+
+    This query joins the sample-level cohort to the long cell_counts fact table
+    and restricts the population dimension to b_cell before averaging raw cell
+    counts. It intentionally uses counts, not percentages, because Part 4 asks
+    for average B-cell count.
+    """
+    query = f"""
+        SELECT
+            AVG(cell_counts.count) AS average_b_cell_count
+        {part4_base_joins()}
+        JOIN cell_counts
+            ON cell_counts.sample_id = samples.sample_id
+        JOIN cell_populations
+            ON cell_populations.cell_population_id =
+                cell_counts.cell_population_id
+        WHERE {baseline_melanoma_miraclib_pbmc_where_clause()}
+            AND subjects.sex = 'M'
+            AND responses.response_name = 'yes'
+            AND cell_populations.population_name = 'b_cell'
+    """
+    row = connection.execute(query).fetchone()
+    if row is None or row["average_b_cell_count"] is None:
+        return None
+    return float(row["average_b_cell_count"])
+
+
+def build_part4_results(connection: sqlite3.Connection) -> dict[str, object]:
+    """Collect all Part 4 values for report generation and dashboard reuse."""
+    return {
+        "sample_count_per_project": sample_count_per_project(connection),
+        "response_counts": response_counts(connection),
+        "sex_counts": sex_counts(connection),
+        "average_b_cell_male_responders": (
+            average_baseline_b_cell_count_for_male_responders(connection)
+        ),
+    }
+
+
+def write_part4_results(results: dict[str, object], output_path: Path) -> None:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    average_b_cell = results["average_b_cell_male_responders"]
+    average_text = "NA" if average_b_cell is None else f"{average_b_cell:.6f}"
+
+    with output_path.open("w", newline="") as output_file:
+        output_file.write("Part 4 Results\n")
+        output_file.write("Cohort: melanoma PBMC baseline samples treated with miraclib\n\n")
+
+        output_file.write("Sample count per project\n")
+        output_file.write("project,sample_count\n")
+        for row in results["sample_count_per_project"]:
+            output_file.write(f"{row['project']},{row['sample_count']}\n")
+
+        output_file.write("\nResponder vs non-responder counts\n")
+        output_file.write("response,sample_count\n")
+        for row in results["response_counts"]:
+            output_file.write(f"{row['response']},{row['sample_count']}\n")
+
+        output_file.write("\nMale vs female counts\n")
+        output_file.write("sex,sample_count\n")
+        for row in results["sex_counts"]:
+            output_file.write(f"{row['sex']},{row['sample_count']}\n")
+
+        output_file.write("\nAverage B-cell count for melanoma male responders at baseline\n")
+        output_file.write(f"average_b_cell_count,{average_text}\n")
+
+
+def run_part4(
+    connection: sqlite3.Connection,
+    output_path: Path,
+) -> dict[str, object]:
+    results = build_part4_results(connection)
+    write_part4_results(results, output_path)
+    return results
+
+
 def main() -> None:
     args = parse_args()
     database_path = args.database.resolve()
     summary_path = args.summary_output.resolve()
     boxplot_path = args.boxplot_output.resolve()
     significance_path = args.significance_output.resolve()
+    part4_path = args.part4_output.resolve()
 
     connection = connect_read_only(database_path)
     try:
@@ -312,6 +477,7 @@ def main() -> None:
             boxplot_path,
             significance_path,
         )
+        part4_results = run_part4(connection, part4_path)
     finally:
         connection.close()
 
@@ -322,6 +488,11 @@ def main() -> None:
     print(f"Wrote boxplot: {boxplot_path}")
     print(f"Wrote significance results: {significance_path}")
     print(f"Significance rows: {significance_rows}")
+    print(f"Wrote Part 4 results: {part4_path}")
+    print(
+        "Part 4 project rows: "
+        f"{len(part4_results['sample_count_per_project'])}"
+    )
 
 
 if __name__ == "__main__":

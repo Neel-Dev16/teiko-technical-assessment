@@ -1,0 +1,20 @@
+Part 4 Results
+Cohort: melanoma PBMC baseline samples treated with miraclib
+
+Sample count per project
+project,sample_count
+prj1,384
+prj3,272
+
+Responder vs non-responder counts
+response,sample_count
+no,325
+yes,331
+
+Male vs female counts
+sex,sample_count
+F,312
+M,344
+
+Average B-cell count for melanoma male responders at baseline
+average_b_cell_count,10401.277174
